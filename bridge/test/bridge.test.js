@@ -8,7 +8,7 @@ import { Bridge, friendlyError, parseFrame, activityLabel, pendingRequest, runSu
 import { holdOpen } from './hold-open.mjs';
 import { SlotBank, FileInUse, LONG_SILENT_WAV } from '../src/slots.js';
 import { luaValue } from '../src/luaser.js';
-import { markdownToWow, markdownToSpeech } from '../src/format.js';
+import { markdownToWow, markdownToParts, extractCodeBlocks, markdownToSpeech } from '../src/format.js';
 import { RS, US } from '../src/codec.js';
 import { seal } from '../src/strip-crypto.js';
 import crypto from 'node:crypto';
@@ -47,6 +47,8 @@ function fakeBridge(slots = 8, config = {}) {
   b.t3.threads.set('t1', { id: 't1', title: 'Fix | the build', projectId: 'p1', status: 'running', activityRunStatus: 'running', updatedAt: new Date().toISOString() });
   b.t3.projects.set('p1', { id: 'p1', title: 'demo' });
   b.voice.speak = () => true;
+  b.clipboard.backendOverride = { name: 'test-clip' };
+  b.clipboard.write = async (text) => calls.push(['copy', text]);
   return { b, dir, calls };
 }
 
@@ -1477,5 +1479,93 @@ test('the family part is left out of later slots while the addon holds it, never
   assert.ok(b.publishNow('test'));
   assert.match(slot(4), /fam=\{id="idle"/, 'a changed family is sent');
   assert.equal(b.client.hashes.fam, null, 'and the old hash is no longer trusted');
+  b.stop();
+});
+
+test('fenced markdown blocks split cleanly, including nested 4-backtick fences and indented blocks', () => {
+  const md = [
+    'Before inline ```not a block``` text.',
+    '```bash',
+    'ls -la | grep foo',
+    '```',
+    'Between.',
+    '````markdown',
+    'Run this:',
+    '```bash',
+    'git status',
+    '```',
+    '````',
+    '  ~~~lua',
+    '  print("hi → ok")',
+    '  ~~~',
+    'After.',
+  ].join('\n');
+  const blocks = extractCodeBlocks(md);
+  assert.deepEqual(blocks, [
+    { lang: 'bash', raw: 'ls -la | grep foo' },
+    { lang: 'markdown', raw: 'Run this:\n```bash\ngit status\n```' },
+    { lang: 'lua', raw: 'print("hi → ok")' },
+  ]);
+  const parts = markdownToParts(md);
+  assert.equal(parts.length, 6);
+  assert.equal(parts[0].kind, 'text');
+  assert.match(parts[0].text, /not a block/);
+  assert.equal(parts[1].kind, 'code');
+  assert.equal(parts[1].n, 1);
+  assert.equal(parts[1].lang, 'bash');
+  assert.equal(parts[1].raw, 'ls -la | grep foo');
+  assert.equal(parts[1].text, 'ls -la || grep foo');
+  assert.equal(parts[3].kind, 'code');
+  assert.equal(parts[3].n, 2);
+  assert.equal(parts[3].raw, 'Run this:\n```bash\ngit status\n```');
+  assert.equal(parts[4].kind, 'code');
+  assert.equal(parts[4].n, 3);
+  assert.equal(parts[4].raw, 'print("hi → ok")');
+  assert.equal(parts[4].text, 'print("hi -> ok")');
+  assert.equal(parts[5].kind, 'text');
+  assert.equal(parts[5].text, 'After.');
+});
+
+test('messages and plans with code blocks carry parts and the copy command writes the full raw block', async () => {
+  const { b, calls } = fakeBridge();
+  b.client = { session: 'sess', ui: 'ui1', ackedSeq: -1, flags: 'o', view: 't1', hashes: {} };
+  const big = 'echo ' + 'x'.repeat(5000) + ' | grep →';
+  const at = '2026-11-01T00:00:00Z';
+  b.t3.threads.get('t1').status = 'idle';
+  b.t3.threads.get('t1').activityRunStatus = undefined;
+  b.t3.threads.get('t1').latestTurn = { state: 'completed' };
+  b.views.set('t1', {
+    projection: {
+      messages: [
+        { id: 'm1', role: 'user', text: 'plain message', createdAt: at },
+        { id: 'm2', role: 'assistant', text: 'Try:\n```bash\n' + big + '\n```\nDone.', createdAt: at },
+      ],
+      turnItems: [{ type: 'proposed_plan', markdown: 'Step 1:\n```lua\n/run print(1)\n```' }],
+      runtimeRequests: [],
+      runs: [],
+    },
+    fetchedAt: Date.now(),
+  });
+  const snap = b.buildSnapshot();
+  assert.equal(snap.bridge.clip, 'test-clip');
+  assert.equal(snap.view.msgs[0].p, undefined, 'plain messages stay compact without parts');
+  assert.equal(snap.view.msgs[0].t, 'plain message');
+  const coded = snap.view.msgs[1];
+  assert.equal(coded.id, 'm2');
+  assert.ok(Array.isArray(coded.p));
+  const codePart = coded.p.find((p) => p.k === 'c');
+  assert.equal(codePart.l, 'bash');
+  assert.equal(codePart.n, 1);
+  assert.equal(codePart.tr, true, 'truncated block marks tr for the copy box hint');
+
+  await b.runCommand({ id: 10, verb: 'copy', args: ['t1', 'm2', '1'] });
+  assert.deepEqual(calls.at(-1), ['copy', big], 'copy command writes the full untruncated raw block');
+  assert.equal(b.results.at(-1).ok, true);
+
+  await b.runCommand({ id: 11, verb: 'copy', args: ['t1', 'plan', '1'] });
+  assert.deepEqual(calls.at(-1), ['copy', '/run print(1)']);
+
+  await b.runCommand({ id: 12, verb: 'copy', args: ['t1', 'm2', '9'] });
+  assert.equal(b.results.at(-1).ok, false);
   b.stop();
 });

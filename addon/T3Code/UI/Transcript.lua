@@ -9,6 +9,7 @@ ns.Transcript = T
 
 T.echo = {}      -- threadId -> { text, at, after } sent but not yet in a snapshot
 T.answers = {}   -- requestId -> { [questionId] = { value = true, ... } }
+T.pendingCopy = {} -- cmdId -> { ed, owner } awaiting desktop clipboard result
 
 local QUICK_REPLIES = {
 	"Carry on.",
@@ -18,7 +19,9 @@ local QUICK_REPLIES = {
 }
 
 local BODY_FONT = "GameFontHighlight"
+local CODE_FONT = "GameFontHighlightSmall"
 local PAD_X = 10
+local copyListed -- UISpecialFrames only wants the copy panel's name once, across rebuilds
 
 ---------------------------------------------------------------------------
 -- Measuring text so rows get the right height
@@ -46,6 +49,189 @@ function T:BodyWidth()
 	return w - PAD_X * 2 - 26
 end
 
+function T:CodeBodyWidth()
+	return math.max(80, self:BodyWidth() - 16)
+end
+
+function T:CanCopyToClipboard()
+	local b = ns.Store.data.bridge
+	return type(b) == "table" and type(b.clip) == "string" and b.clip ~= "" and true or false
+end
+
+function T:IsRecentlyCopied(copyKey)
+	return copyKey ~= nil and self.copiedKey == copyKey and self.copiedUntil ~= nil and GetTime() < self.copiedUntil
+end
+
+local function JoinPartsText(parts)
+	local out = {}
+	for _, part in ipairs(parts or {}) do
+		if part.k == "c" then
+			table.insert(out, "(code block)")
+		elseif part.t and part.t ~= "" then
+			table.insert(out, part.t)
+		end
+	end
+	return table.concat(out, "\n")
+end
+
+function T:MessageText(m)
+	if not m then return "" end
+	if m.t and m.t ~= "" then return m.t end
+	if m.p then return JoinPartsText(m.p) end
+	return ""
+end
+
+function T:PlanText(v)
+	if not v then return "" end
+	if v.plan and v.plan ~= "" then return v.plan end
+	if v.pp then return JoinPartsText(v.pp) end
+	return ""
+end
+
+function T:CopyBoxOpen()
+	return self.copyPanel and self.copyPanel:IsShown() and self.copyPanel or nil
+end
+
+function T:OpenCopyBox(ed, owner)
+	if not ed then return end
+	local parent = ns.Main and ns.Main.frame or UIParent
+	local p = self.copyPanel
+	if not p then
+		local theme = ns.Theme.Get()
+		p = CreateFrame("Frame", "T3CodeCopyPanel", parent)
+		p:SetFrameStrata("FULLSCREEN_DIALOG")
+		p:SetToplevel(true)
+		p:SetSize(560, 340)
+		p:SetPoint("CENTER", parent, "CENTER", 0, 0)
+		p:SetMovable(true)
+		p:EnableMouse(true)
+		p:SetClampedToScreen(true)
+		local bg = p:CreateTexture(nil, "BACKGROUND")
+		if theme then
+			ns.Theme.Paint(bg, theme.overlay)
+			bg:SetAllPoints()
+			ns.Theme.Edges(p, theme.popupBorder)
+		else
+			bg:SetAtlas("common-dropdown-bg")
+			bg:SetPoint("TOPLEFT", -10, 3)
+			bg:SetPoint("BOTTOMRIGHT", 10, -3)
+			bg:SetAlpha(0.95)
+			if not bg:GetAtlas() then bg:SetColorTexture(0.05, 0.05, 0.05, 0.95) end
+			local solid = p:CreateTexture(nil, "BACKGROUND", nil, -1)
+			solid:SetAllPoints()
+			solid:SetColorTexture(0.03, 0.03, 0.03, 1)
+		end
+
+		local drag = CreateFrame("Frame", nil, p)
+		drag:SetPoint("TOPLEFT", 0, 0)
+		drag:SetPoint("TOPRIGHT", 0, 0)
+		drag:SetHeight(30)
+		drag:EnableMouse(true)
+		drag:RegisterForDrag("LeftButton")
+		drag:SetScript("OnDragStart", function() p:StartMoving() end)
+		drag:SetScript("OnDragStop", function() p:StopMovingOrSizing() end)
+
+		p.Title = UI.Text(p, "GameFontNormal", "LEFT")
+		p.Title:SetPoint("TOPLEFT", 14, -10)
+		p.Title:SetPoint("RIGHT", -14, 0)
+		p.Title:SetWordWrap(false)
+
+		local inset = UI.Inset(p)
+		inset:SetPoint("TOPLEFT", 12, -32)
+		inset:SetPoint("BOTTOMRIGHT", -12, 42)
+		p.Inset = inset
+
+		local box = CreateFrame("Frame", nil, inset, theme and "T3CodeCopyBoxModernTemplate" or "T3CodeCopyBoxTemplate")
+		box:SetPoint("TOPLEFT", 8, -6)
+		box:SetPoint("BOTTOMRIGHT", -8, 6)
+		box:RegisterCallback("OnEscapePressed", function() p:Hide() end, T)
+		p.Box = box
+
+		p.Close = UI.Button(p, "Close", 72, function() p:Hide() end)
+		p.Close:SetPoint("BOTTOMRIGHT", -12, 10)
+		p.SelectAll = UI.Button(p, "Select all", 86, function()
+			local eb = p.Box:GetEditBox()
+			if eb then
+				eb:SetFocus()
+				eb:HighlightText()
+			end
+		end)
+		p.SelectAll:SetPoint("RIGHT", p.Close, "LEFT", -6, 0)
+		p.CopyClip = UI.Button(p, "Copy to clipboard", 132, function()
+			if p.ed then
+				T:CopyBlock(p.ed, p.owner)
+				p:Hide()
+			end
+		end, true)
+		p.CopyClip:SetPoint("RIGHT", p.SelectAll, "LEFT", -6, 0)
+
+		p.Hint = UI.Text(p, "GameFontDisableSmall", "LEFT")
+		p.Hint:SetPoint("BOTTOMLEFT", 14, 16)
+		p.Hint:SetPoint("RIGHT", p.CopyClip, "LEFT", -8, 0)
+		p.Hint:SetWordWrap(false)
+
+		p:SetScript("OnHide", function(self)
+			local eb = self.Box and self.Box:GetEditBox()
+			if eb then eb:ClearFocus() end
+			ns:Fire("CopyBoxClosed", self.owner)
+		end)
+		p:Hide()
+		if not copyListed then
+			tinsert(UISpecialFrames, "T3CodeCopyPanel")
+			copyListed = true
+		end
+		self.copyPanel = p
+	end
+	p.ed = ed
+	p.owner = owner
+	local label = ed.lang and ed.lang ~= "" and ("Copy " .. ed.lang) or "Copy code"
+	p.Title:SetText(label)
+	local canClip = self:CanCopyToClipboard() and ed.msgKey ~= nil and ed.blockN ~= nil
+	p.CopyClip:SetShown(canClip)
+	p.Hint:ClearAllPoints()
+	p.Hint:SetPoint("BOTTOMLEFT", 14, 16)
+	p.Hint:SetPoint("RIGHT", canClip and p.CopyClip or p.SelectAll, "LEFT", -8, 0)
+	local keyHint = (IsMacClient and IsMacClient() and "Cmd+C" or "Ctrl+C") .. " to copy · Esc to close"
+	if ed.truncated then
+		keyHint = canClip and (keyHint .. " · truncated here, use Copy to clipboard for all") or (keyHint .. " · truncated")
+	end
+	p.Hint:SetText(keyHint)
+	p.Box:SetText(ed.raw or "")
+	p:Show()
+	local eb = p.Box:GetEditBox()
+	if eb then
+		eb:SetCursorPosition(0)
+		eb:SetFocus()
+		eb:HighlightText()
+	end
+	PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+	ns:Fire("CopyBoxOpened", p)
+end
+
+function T:CopyBlock(ed, owner)
+	if not ed then return end
+	if not self:CanCopyToClipboard() or not ns.viewId or not ed.msgKey or not ed.blockN then
+		self:OpenCopyBox(ed, owner)
+		return
+	end
+	local cmd = ns.Transport:Send("copy", ns.viewId, ed.msgKey, tostring(ed.blockN))
+	if not cmd then
+		self:OpenCopyBox(ed, owner)
+		return
+	end
+	self.pendingCopy[cmd] = { ed = ed, owner = owner }
+	self.copiedKey = ed.copyKey
+	self.copiedUntil = GetTime() + 2
+	PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+	self:ShowCopied()
+	C_Timer.After(2.1, function()
+		if T.copiedKey == ed.copyKey and T.copiedUntil and GetTime() >= T.copiedUntil then
+			T.copiedKey = nil
+			T:ShowCopied()
+		end
+	end)
+end
+
 ---------------------------------------------------------------------------
 -- Element initializers
 
@@ -54,6 +240,25 @@ end
 local function ShowSpeak(button, m)
 	button.reading = ns.Reading(ns.ReadingKey(ns.viewId, m.n))
 	UI.TintActive(button.Icon, button.reading)
+end
+
+local function QueueReflow(ed, needed)
+	if needed > (ed.height or 0) + 1 then
+		ed.height = needed
+		if ed.fixKey then T.heightFix[ed.fixKey] = needed end
+		if not T.reflowQueued then
+			T.reflowQueued = true
+			C_Timer.After(0, function()
+				T.reflowQueued = nil
+				T:Reflow()
+			end)
+		end
+	end
+end
+
+local function ShowCopiedButton(button, ed)
+	if not button or not ed then return end
+	button:SetText(T:IsRecentlyCopied(ed.copyKey) and "Copied" or "Copy")
 end
 
 local function InitMessage(frame, ed)
@@ -79,28 +284,117 @@ local function InitMessage(frame, ed)
 	else
 		frame.Label:SetText(ns.Color("agent", "Agent") .. (m.live and ns.Color("grey", "  writing…") or ""))
 	end
-	frame.Body:SetWidth(T:BodyWidth())
-	frame.Body:SetText(ns.Theme.Markup(m.t))
-	-- If the real text is taller than estimated (font or scale differences), grow the
-	-- row and lay the list out again rather than letting the next row overlap it.
-	local needed = 34 + math.ceil(frame.Body:GetStringHeight())
-	if needed > (ed.height or 0) + 1 then
-		ed.height = needed
-		T.heightFix[ed.fixKey] = needed
-		if not T.reflowQueued then
-			T.reflowQueued = true
-			C_Timer.After(0, function()
-				T.reflowQueued = nil
-				T:Reflow()
-			end)
-		end
-	end
 	frame.Time:SetText(m.at and date("%H:%M", m.at) or "")
 	frame.Speak:SetShown(m.r == "a")
 	frame.Speak:SetScript("OnClick", function()
-		if ns.Reading(ns.ReadingKey(ns.viewId, m.n)) then ns.Hush() else ns.Speak(m.t, ns.viewId, m.n) end
+		if ns.Reading(ns.ReadingKey(ns.viewId, m.n)) then ns.Hush() else ns.Speak(T:MessageText(m), ns.viewId, m.n) end
 	end)
 	ShowSpeak(frame.Speak, m)
+	if ed.headerOnly then
+		frame.Body:SetText("")
+		frame.Body:Hide()
+		return
+	end
+	frame.Body:Show()
+	frame.Body:SetWidth(T:BodyWidth())
+	frame.Body:SetText(ns.Theme.Markup(ed.text or m.t or ""))
+	-- If the real text is taller than estimated (font or scale differences), grow the
+	-- row and lay the list out again rather than letting the next row overlap it.
+	QueueReflow(ed, 34 + math.ceil(frame.Body:GetStringHeight()))
+end
+
+local function InitCont(frame, ed)
+	if not frame.Body then
+		frame.Body = frame:CreateFontString(nil, "ARTWORK", UI.Font(BODY_FONT))
+		frame.Body:SetPoint("TOPLEFT", PAD_X, -2)
+		frame.Body:SetJustifyH("LEFT")
+		frame.Body:SetJustifyV("TOP")
+		frame.Body:SetSpacing(BODY_SPACING)
+	end
+	frame.Body:SetWidth(T:BodyWidth())
+	frame.Body:SetText(ns.Theme.Markup(ed.text or ""))
+	QueueReflow(ed, 8 + math.ceil(frame.Body:GetStringHeight()))
+end
+
+local function InitCode(frame, ed)
+	if not frame.Box then
+		local theme = ns.Theme.Get()
+		local box = CreateFrame("Frame", nil, frame)
+		box:SetPoint("TOPLEFT", PAD_X, -2)
+		box:SetPoint("BOTTOMRIGHT", -(PAD_X + 26), 2)
+		if theme then
+			local bg = ns.Theme.Solid(box, theme.panel)
+			bg:SetAllPoints()
+			ns.Theme.Edges(box, theme.hairline)
+			local rule = ns.Theme.Solid(box, theme.hairline, "ARTWORK")
+			rule:SetHeight(1)
+			rule:SetPoint("TOPLEFT", 1, -26)
+			rule:SetPoint("TOPRIGHT", -1, -26)
+		else
+			local bg = box:CreateTexture(nil, "BACKGROUND")
+			bg:SetColorTexture(0.04, 0.04, 0.07, 0.6)
+			bg:SetAllPoints()
+			local borderColor = { 0.45, 0.38, 0.25, 0.55 }
+			ns.Theme.Edges(box, borderColor)
+			local rule = ns.Theme.Solid(box, borderColor, "ARTWORK")
+			rule:SetHeight(1)
+			rule:SetPoint("TOPLEFT", 1, -26)
+			rule:SetPoint("TOPRIGHT", -1, -26)
+		end
+		frame.Box = box
+
+		frame.Lang = box:CreateFontString(nil, "ARTWORK", UI.Font("GameFontDisableSmall"))
+		frame.Lang:SetPoint("TOPLEFT", 8, -7)
+		frame.Lang:SetJustifyH("LEFT")
+
+		frame.Copy = UI.Button(box, "Copy", 58)
+		frame.Copy:SetHeight(20)
+		frame.Copy:SetPoint("TOPRIGHT", -4, -3)
+		frame.Copy:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+		UI.Tooltip(frame.Copy, function()
+			return T:CanCopyToClipboard() and "Copy to clipboard" or "Copy block"
+		end, function()
+			if T:CanCopyToClipboard() then
+				return "Copies this block straight to your clipboard. Right-click to open it in a text box."
+			end
+			return "Open this block in a text box so you can copy it (Ctrl+C)."
+		end)
+
+		frame.Select = UI.Button(box, "Select", 58)
+		frame.Select:SetHeight(20)
+		frame.Select:SetPoint("RIGHT", frame.Copy, "LEFT", -4, 0)
+		UI.Tooltip(frame.Select, "Open copy box", "Show this block in a text box so you can select and copy it manually.")
+
+		frame.Body = box:CreateFontString(nil, "ARTWORK", UI.Font(CODE_FONT))
+		frame.Body:SetPoint("TOPLEFT", 8, -32)
+		frame.Body:SetJustifyH("LEFT")
+		frame.Body:SetJustifyV("TOP")
+		frame.Body:SetSpacing(BODY_SPACING)
+		if theme then
+			ns.Theme.SetText(frame.Body, theme.text)
+		else
+			frame.Body:SetTextColor(0.66, 0.78, 0.98)
+		end
+	end
+	frame.Lang:SetText(ed.lang and ed.lang ~= "" and ed.lang or "code")
+	local canClip = T:CanCopyToClipboard()
+	frame.Select:SetShown(canClip)
+	frame.Copy.ed = ed
+	frame.Select.ed = ed
+	frame.Copy:SetScript("OnClick", function(self, button)
+		if button == "RightButton" or not T:CanCopyToClipboard() then
+			T:OpenCopyBox(ed, self)
+		else
+			T:CopyBlock(ed, self)
+		end
+	end)
+	frame.Select:SetScript("OnClick", function(self)
+		T:OpenCopyBox(ed, self)
+	end)
+	ShowCopiedButton(frame.Copy, ed)
+	frame.Body:SetWidth(T:CodeBodyWidth())
+	frame.Body:SetText(ed.display or "")
+	QueueReflow(ed, 42 + math.ceil(frame.Body:GetStringHeight()))
 end
 
 local function InitNote(frame, ed)
@@ -220,6 +514,8 @@ function T:Create(parent, header, composer)
 	local view = CreateScrollBoxListLinearView(4, 8, 0, 0, 4)
 	view:SetElementFactory(function(factory, ed)
 		if ed.kind == "msg" then factory("T3CodeMessageRowTemplate", InitMessage)
+		elseif ed.kind == "cont" then factory("T3CodeContRowTemplate", InitCont)
+		elseif ed.kind == "code" then factory("T3CodeCodeRowTemplate", InitCode)
 		elseif ed.kind == "option" then factory("T3CodeOptionRowTemplate", InitOption)
 		else factory("T3CodeNoteRowTemplate", InitNote) end
 	end)
@@ -233,9 +529,14 @@ end
 
 -- Drop the conversation's frames: the window is being rebuilt under another design.
 function T:Teardown()
+	if self.copyPanel then
+		self.copyPanel:Hide()
+		self.copyPanel = nil
+	end
 	self.inset, self.header, self.top = nil, nil, nil
 	self.scrollBox, self.scrollBar, self.view = nil, nil, nil
 	self.key, self.dp = nil, nil
+	self.copiedKey, self.copiedUntil = nil, nil
 end
 
 -- What the conversation hangs under: the header, or the family bar while it's shown.
@@ -281,11 +582,71 @@ local function EchoArrived(echo, m)
 	return type(m.at) == "number" and m.at >= echo.at - 30
 end
 
-local function MessageElement(msg, echo)
+local function MessageElement(msg, echo, opts)
+	opts = opts or {}
+	if opts.headerOnly then
+		return { kind = "msg", msg = msg, echo = echo, headerOnly = true, height = 22 }
+	end
 	local width = T:BodyWidth()
-	local fixKey = math.floor(width) .. ":" .. msg.t
-	local height = math.max(34 + Measure(msg.t, width, UI.Font(BODY_FONT), BODY_SPACING), T.heightFix[fixKey] or 0)
-	return { kind = "msg", msg = msg, echo = echo, height = height, fixKey = fixKey }
+	local text = opts.text or msg.t or ""
+	local fixKey = "m:" .. math.floor(width) .. ":" .. text
+	local height = math.max(34 + Measure(text, width, UI.Font(BODY_FONT), BODY_SPACING), T.heightFix[fixKey] or 0)
+	return { kind = "msg", msg = msg, echo = echo, text = text, height = height, fixKey = fixKey }
+end
+
+local function ContElement(text)
+	local width = T:BodyWidth()
+	local fixKey = "c:" .. math.floor(width) .. ":" .. text
+	local height = math.max(8 + Measure(text, width, UI.Font(BODY_FONT), BODY_SPACING), T.heightFix[fixKey] or 0)
+	return { kind = "cont", text = text, height = height, fixKey = fixKey }
+end
+
+local function CodeElement(msgKey, part)
+	local width = T:CodeBodyWidth()
+	local raw = part.c or ""
+	local display = part.t or raw:gsub("|", "||")
+	local fixKey = "k:" .. math.floor(width) .. ":" .. display
+	local height = math.max(42 + Measure(display, width, UI.Font(CODE_FONT), BODY_SPACING), T.heightFix[fixKey] or 0)
+	return {
+		kind = "code",
+		msgKey = msgKey,
+		blockN = part.n,
+		lang = part.l or "",
+		raw = raw,
+		display = display,
+		truncated = part.tr or nil,
+		copyKey = tostring(ns.viewId) .. ":" .. tostring(msgKey) .. ":" .. tostring(part.n),
+		height = height,
+		fixKey = fixKey,
+	}
+end
+
+local function AppendMessageElements(list, m, echo)
+	if not m.p or #m.p == 0 then
+		table.insert(list, MessageElement(m, echo))
+		return
+	end
+	local msgKey = m.id or tostring(m.n)
+	local headerShown = false
+	for _, part in ipairs(m.p) do
+		if part.k == "c" then
+			if not headerShown then
+				table.insert(list, MessageElement(m, echo, { headerOnly = true }))
+				headerShown = true
+			end
+			table.insert(list, CodeElement(msgKey, part))
+		else
+			if not headerShown then
+				table.insert(list, MessageElement(m, echo, { text = part.t }))
+				headerShown = true
+			else
+				table.insert(list, ContElement(part.t))
+			end
+		end
+	end
+	if not headerShown then
+		table.insert(list, MessageElement(m, echo))
+	end
 end
 
 local function Note(text, icon, opts)
@@ -391,7 +752,7 @@ function T:Elements()
 	end
 	local echo = self.echo[id]
 	for _, m in ipairs(v.msgs or {}) do
-		table.insert(list, MessageElement(m))
+		AppendMessageElements(list, m)
 		if echo and m.r == "u" and EchoArrived(echo, m) then
 			self.echo[id] = nil
 			echo = nil
@@ -454,8 +815,28 @@ function T:Elements()
 			end
 		end
 	elseif t and t.s == "plan" then
-		table.insert(list, Note(ns.Color("orange", "The agent has a plan ready") .. (v.plan and (":\n\n" .. v.plan) or "."), "common-icon-forwardarrow"))
-		table.insert(list, Option("Read the plan aloud", function() ns.Speak(v.plan or "", id, "plan") end))
+		if v.pp and #v.pp > 0 then
+			local heading = ns.Color("orange", "The agent has a plan ready:")
+			local first = v.pp[1]
+			local startAt = 1
+			if first and first.k ~= "c" then
+				table.insert(list, Note(heading .. "\n\n" .. (first.t or ""), "common-icon-forwardarrow"))
+				startAt = 2
+			else
+				table.insert(list, Note(heading, "common-icon-forwardarrow"))
+			end
+			for i = startAt, #v.pp do
+				local part = v.pp[i]
+				if part.k == "c" then
+					table.insert(list, CodeElement("plan", part))
+				elseif part.t and part.t ~= "" then
+					table.insert(list, ContElement(part.t))
+				end
+			end
+		else
+			table.insert(list, Note(ns.Color("orange", "The agent has a plan ready") .. (v.plan and (":\n\n" .. v.plan) or "."), "common-icon-forwardarrow"))
+		end
+		table.insert(list, Option("Read the plan aloud", function() ns.Speak(T:PlanText(v), id, "plan") end))
 		table.insert(list, Option("Implement the plan", function() ns.Main:Send("Implement the plan.") end, nil, { primary = true }))
 		table.insert(list, Option("Explain the plan more simply", function() ns.Main:Send("Explain the plan more simply.") end))
 	end
@@ -491,6 +872,30 @@ function T:ShowReading()
 	end)
 end
 
+function T:ShowCopied()
+	if not self.scrollBox then return end
+	self.scrollBox:ForEachFrame(function(frame, ed)
+		if ed.kind == "code" and frame.Copy then ShowCopiedButton(frame.Copy, ed) end
+	end)
+end
+
+ns:On("WindowHidden", function()
+	if T.copyPanel and T.copyPanel:IsShown() then T.copyPanel:Hide() end
+end)
+
+ns:On("CommandResult", function(r)
+	if not r or not T.pendingCopy[r.id] then return end
+	local pending = T.pendingCopy[r.id]
+	T.pendingCopy[r.id] = nil
+	if r.ok == false then
+		if T.copiedKey == pending.ed.copyKey then
+			T.copiedKey = nil
+			T:ShowCopied()
+		end
+		T:OpenCopyBox(pending.ed, pending.owner)
+	end
+end)
+
 function T:Refresh(force)
 	if not self.scrollBox then return end
 	local echo = ns.viewId and self.echo[ns.viewId]
@@ -509,6 +914,7 @@ function T:Refresh(force)
 	local key = table.concat({
 		tostring(ns.viewId), ns.Store.viewKey or "", ns.Main.mode, context,
 		echo and time() - echo.at < 120 and echo.at or 0, math.floor(self:BodyWidth()),
+		tostring(self:CanCopyToClipboard()),
 	}, ":")
 	if key == self.key and not force then
 		self.scrollBox:ForEachFrame(function(frame, ed)
