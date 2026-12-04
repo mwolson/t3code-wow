@@ -56,6 +56,14 @@ function G:Candidates()
 		local s = w:GetEffectiveScale()
 		table.insert(list, { w = w, x = x * s, y = y * s, box = box, ed = ed })
 	end
+	-- An open copy box takes over: only its buttons can be selected.
+	local copyBox = ns.Transcript and ns.Transcript.CopyBoxOpen and ns.Transcript:CopyBoxOpen()
+	if copyBox then
+		add(copyBox.CopyClip)
+		add(copyBox.SelectAll)
+		add(copyBox.Close)
+		return list
+	end
 	-- An open dropdown list takes over: only its rows can be selected.
 	local open = UI.ListOpen()
 	if open then
@@ -86,7 +94,13 @@ function G:Candidates()
 		add(ns.Family.bar.Kids)
 		local tbox = ns.Transcript.scrollBox
 		tbox:ForEachFrame(function(frame, ed)
-			if ed.kind == "option" and InsideBox(frame, tbox) then add(frame, tbox, ed) end
+			if not InsideBox(frame, tbox) then return end
+			if ed.kind == "option" then
+				add(frame, tbox, ed)
+			elseif ed.kind == "code" then
+				add(frame.Select, tbox, ed)
+				add(frame.Copy, tbox, ed)
+			end
 		end)
 		add(main.composer)
 		for _, key in ipairs(main.BAR_KEYS) do add(f.Bar[key]) end
@@ -145,11 +159,12 @@ function G:ResetCursor()
 end
 
 -- What a list row shows (rows are recycled, so remember content, not the frame).
-local function RowKey(ed)
+local function RowKey(ed, role)
 	if not ed then return nil end
 	if ed.thread then return "t:" .. ed.thread.id end
 	if ed.header then return "h:" .. tostring(ed.key) end
 	if ed.kind == "option" then return "o:" .. tostring(ed.label) end
+	if ed.kind == "code" then return "k:" .. tostring(ed.copyKey) .. ":" .. tostring(role or "copy") end
 	if ed.value ~= nil then return "d:" .. tostring(ed.value) end
 end
 
@@ -166,7 +181,12 @@ local function KeyOfFrame(w)
 	for _, box in ipairs(Boxes()) do
 		local found
 		box:ForEachFrame(function(frame, ed)
-			if frame == w then found = RowKey(ed) end
+			if frame == w then
+				found = RowKey(ed)
+			elseif ed and ed.kind == "code" then
+				if frame.Copy == w then found = RowKey(ed, "copy")
+				elseif frame.Select == w then found = RowKey(ed, "select") end
+			end
 		end)
 		if found then return found, box end
 	end
@@ -180,7 +200,13 @@ function G:Reresolve()
 	for _, box in ipairs(Boxes()) do
 		local hit
 		box:ForEachFrame(function(frame, ed)
-			if not hit and RowKey(ed) == self.selectedKey and InsideBox(frame, box) then hit = frame end
+			if hit or not InsideBox(frame, box) then return end
+			if ed and ed.kind == "code" then
+				if RowKey(ed, "copy") == self.selectedKey and Usable(frame.Copy) then hit = frame.Copy
+				elseif RowKey(ed, "select") == self.selectedKey and Usable(frame.Select) then hit = frame.Select end
+			elseif RowKey(ed) == self.selectedKey then
+				hit = frame
+			end
 		end)
 		if hit then
 			local key = self.selectedKey
@@ -293,18 +319,25 @@ end
 --   an open list  Up/Down:  its rows in order, scrolled into view
 
 -- Select element `index` of a ScrollBox, scrolling it into view first if needed.
+local function FrameTarget(frame, ed)
+	if ed and ed.kind == "code" then return frame and frame.Copy end
+	return frame
+end
+
 local function SelectInBox(box, index, align)
 	local ed = index and box:FindElementData(index)
 	if not ed then return false end
 	local frame = box:FindFrame(ed)
-	if frame and InsideBox(frame, box) then
-		G:Highlight(frame)
+	local target = FrameTarget(frame, ed)
+	if target and InsideBox(frame, box) then
+		G:Highlight(target)
 		return true
 	end
 	box:ScrollToElementDataIndex(index, align or ScrollBoxConstants.AlignCenter, nil, true)
 	C_Timer.After(0, function()
 		local fr = box:FindFrame(box:FindElementData(index))
-		if fr then G:Highlight(fr) end
+		local t = FrameTarget(fr, ed)
+		if t then G:Highlight(t) end
 	end)
 	return true
 end
@@ -316,6 +349,17 @@ local function OptionIndexes()
 	for i = 1, box:GetDataProviderSize() do
 		local ed = box:FindElementData(i)
 		if ed and ed.kind == "option" then table.insert(out, i) end
+	end
+	return out
+end
+
+-- Indexes of every interactive transcript row (options and code blocks).
+local function TranscriptActionIndexes()
+	local out = {}
+	local box = ns.Transcript.scrollBox
+	for i = 1, box:GetDataProviderSize() do
+		local ed = box:FindElementData(i)
+		if ed and (ed.kind == "option" or ed.kind == "code") then table.insert(out, i) end
 	end
 	return out
 end
@@ -423,6 +467,20 @@ function G:ExplicitMove(cur, dirKey)
 			if main.mode == "new" then return false end
 			return listShown and self:SelectOpenThreadRow() or false
 		end
+		if cur.box == ns.Transcript.scrollBox and cur.ed and cur.ed.kind == "code" and (dirKey == "PADDLEFT" or dirKey == "PADDRIGHT") then
+			local rowFrame = ns.Transcript.scrollBox:FindFrame(cur.ed)
+			if rowFrame then
+				if dirKey == "PADDLEFT" and cur.w == rowFrame.Copy and Usable(rowFrame.Select) then
+					self:Highlight(rowFrame.Select)
+					return true
+				elseif dirKey == "PADDRIGHT" and cur.w == rowFrame.Select and Usable(rowFrame.Copy) then
+					self:Highlight(rowFrame.Copy)
+					return true
+				elseif dirKey == "PADDRIGHT" then
+					return false
+				end
+			end
+		end
 		if dirKey == "PADDLEFT" then
 			return listShown and self:SelectOpenThreadRow() or false
 		end
@@ -434,7 +492,7 @@ function G:ExplicitMove(cur, dirKey)
 			if top then table.insert(seq, { w = top, row = rows[1] }) end
 			if rows[2][1] then table.insert(seq, { w = rows[2][1], row = rows[2] }) end
 			if main.mode ~= "new" then
-				for _, i in ipairs(OptionIndexes()) do table.insert(seq, { index = i }) end
+				for _, i in ipairs(TranscriptActionIndexes()) do table.insert(seq, { index = i }) end
 			end
 			table.insert(seq, { w = main.composer })
 			local pos
@@ -473,6 +531,20 @@ function G:Move(dirKey)
 	local cur = self:Validate()
 	if not cur then
 		self:SelectDefault()
+		return
+	end
+	local copyBox = ns.Transcript and ns.Transcript.CopyBoxOpen and ns.Transcript:CopyBoxOpen()
+	if copyBox then
+		if d[1] ~= 0 then
+			local cands = self:Candidates()
+			for i, c in ipairs(cands) do
+				if c.w == cur.w and cands[i + d[1]] then
+					self:Highlight(cands[i + d[1]].w)
+					PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+					break
+				end
+			end
+		end
 		return
 	end
 	local open = UI.ListOpen()
@@ -571,8 +643,11 @@ end
 local function Back()
 	local main = ns.Main
 	local box = main.composer
+	local copyBox = ns.Transcript and ns.Transcript.CopyBoxOpen and ns.Transcript:CopyBoxOpen()
 	local open = UI.ListOpen()
-	if open then
+	if copyBox then
+		copyBox:Hide()
+	elseif open then
 		open:Hide()
 	elseif box and box:HasFocus() then
 		box:ClearFocus()
@@ -761,6 +836,16 @@ ns:On("DropdownClosed", function(owner)
 	C_Timer.After(0, function()
 		-- Back to the dropdown button that opened the list.
 		if owner and owner:IsVisible() then G:Highlight(owner) elseif not G:Validate() then G:SelectDefault() end
+	end)
+end)
+
+ns:On("CopyBoxOpened", function()
+	if G.capturing then C_Timer.After(0, function() G:SelectDefault() end) end
+end)
+ns:On("CopyBoxClosed", function(owner)
+	if not G.capturing then return end
+	C_Timer.After(0, function()
+		if owner and Usable(owner) then G:Highlight(owner) elseif not G:Validate() then G:SelectDefault() end
 	end)
 end)
 

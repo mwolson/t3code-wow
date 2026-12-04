@@ -22,9 +22,10 @@ import { threadFamily } from './family.js';
 import { tokenProvider } from './auth.js';
 import { snoozeChoices, snoozedUntil, parseCustomSnooze, describeWhen } from './snooze.js';
 import { Voice } from './voice.js';
+import { Clipboard } from './clipboard.js';
 import { OmarchyUsage, mergeUsage } from './usage.js';
 import { findWowProcess, processKey } from './wow.js';
-import { markdownToWow, markdownToSpeech, firstLine, escapeWow } from './format.js';
+import { markdownToParts, extractCodeBlocks, markdownToSpeech, firstLine, escapeWow } from './format.js';
 import { loadOrCreateKey, deriveKeys, open as openSealed, ENCRYPTED_VERSION } from './strip-crypto.js';
 
 export const VERSION = '0.6.0';
@@ -181,6 +182,23 @@ export function runSummary(projection, now = Date.now()) {
 // those, and T3 Code leaves them out of its own queued count the same way.
 function isT3Notice(m) {
   return m.role === 'user' && (m.notification !== undefined || m.delegatedCompletion !== undefined);
+}
+
+function visibleMessages(projection) {
+  return (projection?.messages || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text?.trim() && !isT3Notice(m));
+}
+
+function wireMarkdownParts(parts) {
+  return parts.map((part) => {
+    if (part.kind === 'code') {
+      const item = { k: 'c', n: part.n, c: part.raw };
+      if (part.lang) item.l = escapeWow(part.lang);
+      if (part.text !== part.raw) item.t = part.text;
+      if (part.truncated) item.tr = true;
+      return item;
+    }
+    return { t: part.text };
+  });
 }
 
 // Follow-ups the player sent that wait behind the run going on. T3 Code queues
@@ -340,6 +358,7 @@ export class Bridge {
     // Every T3 Code machine we show: this one, plus any added with `t3code-wow env add`.
     this.t3 = new Fleet({ localTokens: this.tokens, environments: config.environments || [], log: this.log });
     this.voice = new Voice({ ttsCommand: config.tts?.command || null, rate: config.tts?.rate || 0, log: this.log, onSpeaking: () => this.onSpeaking() });
+    this.clipboard = new Clipboard({ log: this.log });
     this.stateDir = stateDir;
     this.stateFile = path.join(stateDir, 'state.json');
     this.statusFile = path.join(stateDir, 'status.json');
@@ -394,7 +413,7 @@ export class Bridge {
       this.log(`couldn't prepare the update bells: ${err.message}`);
     }
     const v = this.voice.describe();
-    this.log(`speech: ${v.tts || 'none'}; dictation: ${v.dictation || 'none'}; capture: ${this.capture.resolveBackend()}`);
+    this.log(`speech: ${v.tts || 'none'}; dictation: ${v.dictation || 'none'}; clipboard: ${this.clipboard.describe() || 'none'}; capture: ${this.capture.resolveBackend()}`);
     this.t3.on('state', (s, e) => {
       this.log(`T3: ${s}${e ? ` (${e})` : ''}`);
       this.omarchyUsage.refresh(this.usageInstances());
@@ -710,6 +729,13 @@ export class Bridge {
           this.dictate(a0 || 'start');
           ok = null;
           break;
+        case 'copy': {
+          const text = await this.codeBlockFor(a0, a1, a2);
+          if (text === null) throw new Error('that code block is no longer available');
+          await this.clipboard.write(text);
+          msg = 'Copied to clipboard';
+          break;
+        }
         case 'ping':
           ok = null;
           break;
@@ -803,6 +829,23 @@ export class Bridge {
     }
     if (!text) return null;
     return (t?.title ? `${t.title}. ` : '') + markdownToSpeech(text);
+  }
+
+  async codeBlockFor(threadId, which, blockIndex) {
+    const idx = Number(blockIndex);
+    if (!Number.isInteger(idx) || idx < 1) return null;
+    const proj = await this.projection(threadId);
+    let text = null;
+    if (which === 'plan') {
+      text = proposedPlan(proj);
+    } else {
+      const msgs = visibleMessages(proj);
+      const byId = which ? msgs.find((m) => m.id && m.id === which) : null;
+      const m = byId || (/^\d+$/.test(String(which)) ? msgs[Number(which) - 1] : null);
+      text = m?.text || null;
+    }
+    if (!text) return null;
+    return extractCodeBlocks(text)[idx - 1]?.raw ?? null;
   }
 
   // ---------------------------------------------------------------------------
@@ -993,18 +1036,39 @@ export class Bridge {
       const t = t3.threads.get(viewId);
       if (v?.projection) {
         const p = v.projection;
-        const msgs = (p.messages || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text?.trim() && !isT3Notice(m));
+        const msgs = visibleMessages(p);
         let budget = 60000;
         const out = [];
         for (let i = msgs.length - 1; i >= 0 && out.length < 40; i--) {
           const m = msgs[i];
-          const text = markdownToWow(m.text, { maxChars: m.role === 'assistant' ? 4000 : 1500 });
-          budget -= text.length;
-          if (budget < 0 && out.length > 0) break;
-          out.unshift({ r: m.role === 'user' ? 'u' : 'a', t: text, at: sec(m.createdAt), live: m.streaming || undefined, n: i + 1 });
+          const maxChars = m.role === 'assistant' ? 4000 : 1500;
+          const parts = markdownToParts(m.text, { maxChars });
+          const hasCode = parts.some((part) => part.kind === 'code');
+          if (hasCode) {
+            const wireParts = wireMarkdownParts(parts);
+            const cost = wireParts.reduce((sum, part) => sum + (part.t?.length || 0) + (part.c?.length || 0), 0);
+            budget -= cost;
+            if (budget < 0 && out.length > 0) break;
+            out.unshift({
+              r: m.role === 'user' ? 'u' : 'a',
+              id: m.id || undefined,
+              t: '',
+              p: wireParts,
+              at: sec(m.createdAt),
+              live: m.streaming || undefined,
+              n: i + 1,
+            });
+          } else {
+            const text = parts[0]?.text || '';
+            budget -= text.length;
+            if (budget < 0 && out.length > 0) break;
+            out.unshift({ r: m.role === 'user' ? 'u' : 'a', t: text, at: sec(m.createdAt), live: m.streaming || undefined, n: i + 1 });
+          }
         }
         // Each of these walks the whole turn, so ask once.
         const plan = t && threadStatus(t) === 'plan' ? proposedPlan(p) : null;
+        const planParts = plan ? markdownToParts(plan, { maxChars: 6000 }) : null;
+        const planHasCode = Boolean(planParts?.some((part) => part.kind === 'code'));
         const sum = runSummary(p);
         view = {
           id: viewId,
@@ -1013,7 +1077,8 @@ export class Bridge {
           pending: pendingRequest(p) || undefined,
           act: t && threadStatus(t) === 'working' ? escapeWow(activityLabel(p) || 'Working') : undefined,
           err: t?.lastError ? escapeWow(String(t.lastError).slice(0, 300)) : undefined,
-          plan: plan ? markdownToWow(plan, { maxChars: 6000 }) : undefined,
+          plan: plan && !planHasCode ? (planParts[0]?.text || '') : undefined,
+          pp: planHasCode ? wireMarkdownParts(planParts) : undefined,
           sum: sum ? escapeWow(sum) : undefined,
           queued: queuedFollowUps(p) || undefined,
           shots: this.shots.get(viewId)?.length || undefined,
@@ -1043,6 +1108,7 @@ export class Bridge {
         tts: voice.tts || undefined,
         dictation: voice.dictation || undefined,
         dictationHint: voice.hint || undefined,
+        clip: this.clipboard.describe() || undefined,
         slots: this.bank.slots,
         // T3's snooze presets as the choices to offer right now.
         snz: snoozeChoices(this.snoozePresets()).map((c) => ({ k: c.id, l: escapeWow(c.label), w: c.when ? escapeWow(c.when) : undefined })),

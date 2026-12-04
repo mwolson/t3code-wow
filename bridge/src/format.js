@@ -56,25 +56,69 @@ function inline(line) {
   return s;
 }
 
-export function markdownToWow(md, { maxChars = 3500 } = {}) {
-  let text = String(md ?? '').replace(/\r\n/g, '\n');
-  let truncated = false;
-  if (text.length > maxChars) {
-    text = text.slice(0, maxChars);
-    truncated = true;
-  }
-  const out = [];
-  let inFence = false;
+const OPEN_FENCE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+const CLOSE_FENCE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+
+// Split raw markdown into alternating prose and fenced code sections. Matches
+// CommonMark fence lengths so a 4-backtick block keeps inner 3-backtick fences intact.
+function splitFences(text) {
+  const sections = [];
+  let prose = [];
+  let fence = null;
+
+  const flushProse = () => {
+    if (prose.length) {
+      sections.push({ kind: 'prose', lines: prose });
+      prose = [];
+    }
+  };
+  const flushCode = (unclosed) => {
+    const strip = fence.indent > 0 ? new RegExp(`^ {1,${fence.indent}}`) : null;
+    const lines = strip ? fence.lines.map((l) => l.replace(strip, '')) : fence.lines;
+    const raw = lines.join('\n');
+    if (raw.length > 0) {
+      sections.push({ kind: 'code', lang: fence.lang, lines, raw, unclosed });
+    }
+    fence = null;
+  };
+
   for (const raw of text.split('\n')) {
-    const fence = /^\s*```/.test(raw);
     if (fence) {
-      inFence = !inFence;
+      const close = CLOSE_FENCE_RE.exec(raw);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        flushCode(false);
+        continue;
+      }
+      fence.lines.push(raw);
       continue;
     }
-    if (inFence) {
-      out.push(color(CODE, '  ' + escapeWow(raw)));
-      continue;
+    const open = OPEN_FENCE_RE.exec(raw);
+    if (open) {
+      const char = open[2][0];
+      const info = open[3];
+      // Backtick fences cannot carry backticks in their info string (inline ```x```).
+      if (char !== '`' || !info.includes('`')) {
+        flushProse();
+        fence = {
+          char,
+          len: open[2].length,
+          indent: open[1].replace(/\t/g, '  ').length,
+          lang: info.trim().split(/\s+/)[0] || '',
+          lines: [],
+        };
+        continue;
+      }
     }
+    prose.push(raw);
+  }
+  if (fence) flushCode(true);
+  else flushProse();
+  return sections;
+}
+
+function formatProseLines(lines) {
+  const out = [];
+  for (const raw of lines) {
     let m;
     if ((m = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(raw))) {
       out.push(color(GOLD, inline(m[2])));
@@ -93,6 +137,68 @@ export function markdownToWow(md, { maxChars = 3500 } = {}) {
       out.push(inline(raw.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()).join('  ·  ')));
     } else {
       out.push(inline(raw));
+    }
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function extractCodeBlocks(md) {
+  const text = String(md ?? '').replace(/\r\n?/g, '\n');
+  const blocks = [];
+  for (const sec of splitFences(text)) {
+    if (sec.kind === 'code') blocks.push({ lang: sec.lang, raw: sec.raw });
+  }
+  return blocks;
+}
+
+export function markdownToParts(md, { maxChars = 3500 } = {}) {
+  let text = String(md ?? '').replace(/\r\n?/g, '\n');
+  let truncated = false;
+  if (text.length > maxChars) {
+    text = text.slice(0, maxChars);
+    truncated = true;
+  }
+  const parts = [];
+  let blockN = 0;
+  for (const sec of splitFences(text)) {
+    if (sec.kind === 'code') {
+      blockN += 1;
+      parts.push({
+        kind: 'code',
+        n: blockN,
+        lang: sec.lang,
+        raw: sec.raw,
+        text: escapeWow(sec.raw),
+        truncated: (truncated && sec.unclosed) || undefined,
+      });
+    } else {
+      const formatted = formatProseLines(sec.lines);
+      if (formatted) parts.push({ kind: 'text', text: formatted });
+    }
+  }
+  if (truncated) {
+    const note = color(DIM, '… (open the thread in T3 Code for the rest)');
+    const last = parts.at(-1);
+    if (last?.kind === 'text') last.text += '\n' + note;
+    else parts.push({ kind: 'text', text: note });
+  }
+  return parts;
+}
+
+export function markdownToWow(md, { maxChars = 3500 } = {}) {
+  let text = String(md ?? '').replace(/\r\n?/g, '\n');
+  let truncated = false;
+  if (text.length > maxChars) {
+    text = text.slice(0, maxChars);
+    truncated = true;
+  }
+  const out = [];
+  for (const sec of splitFences(text)) {
+    if (sec.kind === 'code') {
+      for (const line of sec.lines) out.push(color(CODE, '  ' + escapeWow(line)));
+    } else {
+      const formatted = formatProseLines(sec.lines);
+      if (formatted) out.push(formatted);
     }
   }
   let s = out.join('\n').replace(/\n{3,}/g, '\n\n').trim();

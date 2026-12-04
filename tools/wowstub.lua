@@ -76,8 +76,13 @@ local SETTERS = {
 	SetText = function(self, t)
 		self._text = t and tostring(t) or ""
 		self._cursor = nil
-		if self._eb then self._eb._cursor = nil end
+		self._highlighted = nil
+		if self._eb then
+			self._eb._cursor = nil
+			self._eb._highlighted = nil
+		end
 	end,
+	HighlightText = function(self) self._highlighted = true end,
 	SetCursorPosition = function(self, n) self._cursor = n end,
 	Show = function(self)
 		local was = self._shown
@@ -121,7 +126,7 @@ local SETTERS = {
 	end,
 	GetScript = function(self, name) return self._scripts[name] end,
 	SetFocus = function(self) self._focus = true end,
-	ClearFocus = function(self) self._focus = false end,
+	ClearFocus = function(self) self._focus = false self._highlighted = nil end,
 	Enable = function(self) self._enabled = true end,
 	Disable = function(self) self._enabled = false end,
 	SetEnabled = function(self, e) self._enabled = e and true or false end,

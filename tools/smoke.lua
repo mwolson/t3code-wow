@@ -2014,6 +2014,128 @@ do
 	check(true, "the rebuilt window still refreshes")
 end
 
+-- Copyable markdown code blocks: card rows, desktop clipboard copy with fallback,
+-- Paste-style copy box, modern/classic fonts, and controller navigation.
+do
+	local savedView = ns.Store.data.view
+	local savedClip = ns.Store.data.bridge and ns.Store.data.bridge.clip
+	local savedTheme = ns.db.settings.theme
+	ns.Store.data.bridge = ns.Store.data.bridge or {}
+	ns.Store.data.bridge.clip = "wl-copy"
+	ns.Main:Open()
+	ns.Main.mode = "thread"
+	local msgWithCode = {
+		r = "a", id = "msg-code-1", t = "", at = time(), n = 1,
+		p = {
+			{ t = "Run this:" },
+			{ k = "c", n = 1, l = "bash", c = "ls -la | grep foo", t = "ls -la || grep foo" },
+			{ t = "Then check:" },
+			{ k = "c", n = 2, l = "", c = "/run print(GetFramerate())" },
+		},
+	}
+	ns.Store.data.view = { id = ns.viewId, msgs = { msgWithCode } }
+	ns.Transcript:Refresh(true)
+	local codeRows, msgRows, contRows = {}, {}, {}
+	for _, r in ipairs(ns.Transcript.scrollBox._rows or {}) do
+		if r.ed.kind == "code" then table.insert(codeRows, r)
+		elseif r.ed.kind == "msg" then table.insert(msgRows, r)
+		elseif r.ed.kind == "cont" then table.insert(contRows, r) end
+	end
+	check(#codeRows == 2 and #msgRows == 1 and #contRows == 1, "a message with two code blocks splits into header, code and continuation rows")
+	check(codeRows[1].frame.Lang:GetText() == "bash" and codeRows[2].frame.Lang:GetText() == "code", "language label falls back to code")
+	check(codeRows[1].frame.Body:GetText() == "ls -la || grep foo", "code row renders escaped display text")
+	check(codeRows[1].frame.Select:IsShown(), "with desktop clipboard, both Copy and Select show")
+
+	-- Clicking Copy sends the copy command to the bridge and marks the button Copied.
+	codeRows[1].frame.Copy:Click()
+	local copyCmd = ns.db.cmdId
+	check(ns.Transport:Payload():find("\031copy\031" .. ns.viewId .. "\031msg-code-1\0311", 1, true) ~= nil, "Copy queues the bridge copy command")
+	check(codeRows[1].frame.Copy:GetText() == "Copied", "Copy flips to Copied after click")
+	check(ns.Transcript:CopyBoxOpen() == nil, "Copy does not open the box when desktop clipboard is available")
+
+	-- A refused copy command falls back to opening the in-game copy box with raw text highlighted.
+	ns:Fire("CommandResult", { id = copyCmd, ok = false, msg = "clipboard failed" })
+	local panel = ns.Transcript:CopyBoxOpen()
+	check(panel ~= nil and panel.Box:GetInputText() == "ls -la | grep foo", "a failed copy opens the copy box with raw text")
+	check(panel.Box:GetEditBox()._highlighted and panel.Box:GetEditBox()._focus, "the copy box focuses and highlights the text")
+	check(panel.CopyClip:IsShown(), "Copy to clipboard button shows inside the box when bridge supports it")
+	panel:Hide()
+	check(ns.Transcript:CopyBoxOpen() == nil, "hiding closes the copy box")
+
+	-- Clicking Select opens the copy box directly.
+	codeRows[2].frame.Select:Click()
+	panel = ns.Transcript:CopyBoxOpen()
+	check(panel ~= nil and panel.Box:GetInputText() == "/run print(GetFramerate())", "Select opens the copy box for that block")
+	panel:Hide()
+
+	-- Without a desktop clipboard tool, Select hides and Copy opens the box directly.
+	ns.Store.data.bridge.clip = nil
+	ns.Transcript:Refresh(true)
+	codeRows = {}
+	for _, r in ipairs(ns.Transcript.scrollBox._rows or {}) do
+		if r.ed.kind == "code" then table.insert(codeRows, r) end
+	end
+	check(not codeRows[1].frame.Select:IsShown(), "without desktop clipboard, Select hides")
+	codeRows[1].frame.Copy:Click()
+	panel = ns.Transcript:CopyBoxOpen()
+	check(panel ~= nil and not panel.CopyClip:IsShown() and panel.Box:GetInputText() == "ls -la | grep foo", "without desktop clipboard, Copy opens the copy box directly")
+
+	-- Modern theme rebuild tears down and rebuilds code rows and copy box using only kit fonts.
+	ns.Store.data.bridge.clip = "wl-copy"
+	ns.db.settings.theme = "modern"
+	ns.Main:ApplyTheme()
+	check(ns.Transcript:CopyBoxOpen() == nil, "switching themes closes and drops the old copy box")
+	ns.Transcript:Refresh(true)
+	codeRows = {}
+	for _, r in ipairs(ns.Transcript.scrollBox._rows or {}) do
+		if r.ed.kind == "code" then table.insert(codeRows, r) end
+	end
+	codeRows[1].frame.Select:Click()
+	local function underRoot(frame, root)
+		while frame do if frame == root then return true end frame = frame._parent end
+	end
+	local badFonts = {}
+	for _, fr in ipairs(Stub.frames) do
+		if fr._kind == "FontString" and underRoot(fr, ns.Main.frame) and fr._fontObject and not tostring(fr._fontObject):find("^T3Modern") then
+			table.insert(badFonts, tostring(fr._fontObject))
+		end
+	end
+	check(#badFonts == 0, "modern code rows and copy box use only kit fonts: " .. table.concat(badFonts, ", "))
+
+	-- Gamepad navigation: copy box takes over, Left/Right steps its buttons, B closes it.
+	Stub.gamepad = true
+	ns.Main.frame:Hide()
+	ns.Main:Open()
+	ns.Transcript:Refresh(true)
+	codeRows = {}
+	for _, r in ipairs(ns.Transcript.scrollBox._rows or {}) do
+		if r.ed.kind == "code" then table.insert(codeRows, r) end
+	end
+	local copyReachable = false
+	for _, c in ipairs(ns.Gamepad:Candidates()) do if c.w == codeRows[1].frame.Copy then copyReachable = true end end
+	check(copyReachable, "the controller can reach a code block's Copy button")
+	ns.Gamepad:Highlight(codeRows[1].frame.Copy)
+	local padDown = ns.Main.frame._scripts.OnGamePadButtonDown
+	padDown(ns.Main.frame, "PADDLEFT")
+	check(ns.Gamepad.selected == codeRows[1].frame.Select, "Left from Copy moves to Select")
+	padDown(ns.Main.frame, "PAD1")
+	panel = ns.Transcript:CopyBoxOpen()
+	check(panel ~= nil and ns.Gamepad.selected == panel.CopyClip, "A on Select opens the copy box and highlights its first button")
+	padDown(ns.Main.frame, "PADDRIGHT")
+	check(ns.Gamepad.selected == panel.SelectAll, "Right in the copy box moves to Select all")
+	padDown(ns.Main.frame, "PAD2")
+	check(ns.Transcript:CopyBoxOpen() == nil and ns.Main.frame:IsShown(), "B closes the copy box, not the T3 Code window")
+	Stub.gamepad = false
+	ns.Main.frame:Hide()
+
+	ns.db.settings.theme = savedTheme
+	ns.Store.data.bridge.clip = savedClip
+	ns.Store.data.view = savedView
+	ns.Main:ApplyTheme()
+	ns.Main:Open()
+	ns.Transcript:Refresh(true)
+end
+
 -- Omarchy's palettes: what a theme leaves out is filled in as omarchy-ui does it, and
 -- settings from before the themes move onto them.
 do

@@ -612,7 +612,7 @@ function M:CreateButtonBar(f)
 				if v.msgs[i].r == "a" then last = v.msgs[i] break end
 			end
 		end
-		if last then ns.Speak(last.t, ns.viewId, last.n) end
+		if last then ns.Speak(ns.Transcript:MessageText(last), ns.viewId, last.n) end
 	end)
 	bar.Speak:SetPoint("LEFT", bar.Mic, "RIGHT", gap, 0)
 
