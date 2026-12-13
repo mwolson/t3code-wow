@@ -358,7 +358,9 @@ function K:Refresh(resetPosition)
 	end
 
 	local entries = {}
-	for _, t in ipairs(ns.Store:Active()) do table.insert(entries, t) end
+	for _, t in ipairs(ns.Store:Active()) do
+		if not t.sa or t.s == "input" or t.s == "plan" then table.insert(entries, t) end
+	end
 	for _, t in ipairs(ns.Store.data.threads) do
 		if #entries >= MAX_LINES then break end
 		if (t.s == "open" or t.s == "failed") and t.un then table.insert(entries, t) end
