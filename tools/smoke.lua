@@ -1676,6 +1676,19 @@ do
 	check(tf.Lines[1]._shown == false and tf:GetHeight() == 22 and tf.Modern.Chevron._texture:find("chevron-right", 1, true), "collapsing the card leaves the band and turns the chevron")
 	ns.db.settings.trackerCollapsed = collapsed
 	ns.Transport.bridgeNow = bridgeNow
+	ns.Store.data.threads = {
+		{ id = "parent", title = "Lead", s = "waiting", l = "Waiting", p = "p" },
+		{ id = "worker", title = "Helper", s = "working", l = "Running tests", p = "p", sa = true },
+		{ id = "watch", title = "Watcher", s = "waiting", l = "Waiting", p = "p", sa = true },
+		{ id = "ask", title = "Question", s = "input", l = "Needs you", p = "p", sa = true },
+		{ id = "review", title = "Review", s = "plan", l = "Review plan", p = "p", sa = true },
+	}
+	ns.Tracker:Refresh()
+	local shownIds = {}
+	for _, line in ipairs(tf.Lines) do
+		if line:IsShown() and line.thread then table.insert(shownIds, line.thread.id) end
+	end
+	check(table.concat(shownIds, ",") == "parent,ask,review", "the tracker only lists subagents that need the player: " .. table.concat(shownIds, ","))
 	ns.Store.data.threads = { { id = "need", title = "Approve", s = "input", l = "Needs you", p = "p" } }
 	ns.Tracker:Refresh()
 	local trackerOn = ns.db.settings.tracker
